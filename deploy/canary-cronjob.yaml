@@ -1,0 +1,51 @@
+# Langfuse canary as a Kubernetes CronJob. Deploy steps: deploy/README.md. Alert rules: deploy/ALERTS.md.
+# Fill the <...> placeholders. Same variable names as keys/benchmark.env; the two keys come from a
+# secret in YOUR secret store - never from this file.
+# What one run sends: one span "langfuse-canary" (input {run_id}, output {ok: true},
+# metadata {canary, host=<pod name>}).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: langfuse-canary
+  labels: {app: langfuse-canary}
+spec:
+  schedule: "* * * * *"            # every minute
+  concurrencyPolicy: Forbid         # a stuck run blocks the next tick -> "canary missing" alert fires
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 10
+  jobTemplate:
+    spec:
+      backoffLimit: 0               # no retry: a failed run IS the signal
+      activeDeadlineSeconds: 240    # canary gives up after CANARY_TIMEOUT_S (120); this is the hard stop
+      template:
+        metadata:
+          labels: {app: langfuse-canary}
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: canary
+              image: <registry>/langfuse-canary:5.3.0     # built from deploy/Dockerfile.canary
+              envFrom:
+                - secretRef:
+                    name: langfuse-canary-keys             # LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY
+              env:
+                - name: LANGFUSE_BASE_URL
+                  value: "https://<langfuse-host-via-the-same-ingress-as-your-apps>"
+                - name: LANGFUSE_EXPECT_PROJECT            # safety check: no write unless the keys
+                  value: "platform-canary"                 # belong to this project
+                - name: CANARY_THRESHOLD_S                 # your lag target: slower = "slow" (exit 1)
+                  value: "60"
+                - name: CANARY_TIMEOUT_S                   # keep 120: a longer timeout delays the
+                  value: "120"                             # second consecutive failure (the page)
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 50m, memory: 96Mi}
+                limits: {cpu: 250m, memory: 256Mi}
